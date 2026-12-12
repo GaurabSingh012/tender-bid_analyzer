@@ -151,6 +151,7 @@ def test_validation_retry_hard_cap_prevents_infinite_loop(
                 "title": "Invented Clause",
                 "severity": "LOW",
                 "policy_section": "Policy Section 9.9",  # Valid regex, NOT in internal_bid_policy.md!
+                "policy_quote": "Invented policy text.",
                 "tender_citation": "Page 1",
                 "reasoning": "Hallucinated policy clause reference.",
                 "requires_escalation": False,

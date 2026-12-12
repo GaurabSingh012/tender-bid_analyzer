@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Protocol, Type
+from typing import Any, Callable, Optional, Protocol, Type
 
 from pydantic import BaseModel
 
@@ -338,6 +338,7 @@ class LocalHeuristicMockLLMClient:
                     "title": f"Extended {int(warranty)}-Year Mandatory Onsite OEM Warranty",
                     "severity": "HIGH",
                     "policy_section": "Policy Section 2.1",
+                    "policy_quote": "Any bid mandating more than 3 years of onsite OEM warranty (e.g., 5 years) is classified as HIGH risk and must be escalated to the Bid Manager for margin approval.",
                     "tender_citation": cite,
                     "reasoning": f"Tender mandates {warranty} years of onsite OEM warranty, exceeding the 3-year threshold and requiring Bid Manager margin approval.",
                     "requires_escalation": True,
@@ -349,6 +350,7 @@ class LocalHeuristicMockLLMClient:
                     "title": f"Standard {int(warranty)}-Year Onsite Warranty",
                     "severity": "LOW",
                     "policy_section": "Policy Section 2.1",
+                    "policy_quote": "Standard hardware bids with up to 3 years of onsite warranty are LOW risk.",
                     "tender_citation": "Base PDF Page 5 Additional Specifications & Page 9 ATC Clause 16",
                     "reasoning": f"{int(warranty)}-year onsite warranty is within the standard <=3 year low-risk limit.",
                     "requires_escalation": False,
@@ -362,6 +364,7 @@ class LocalHeuristicMockLLMClient:
                     "title": f"Elevated ePBG Requirement ({epbg}%)",
                     "severity": "HIGH",
                     "policy_section": "Policy Section 1.3",
+                    "policy_quote": "Performance Bank Guarantees (ePBG) above 5% of contract value are classified as HIGH risk and require Bid Manager escalation.",
                     "tender_citation": "Base PDF Page 2, ePBG Detail",
                     "reasoning": f"ePBG of {epbg}% exceeds the 5% internal cap and requires Bid Manager escalation.",
                     "requires_escalation": True,
@@ -376,6 +379,7 @@ class LocalHeuristicMockLLMClient:
                     "title": f"Corrigendum Unpriced Option Clause Expansion ({int(opt_pct)}%)",
                     "severity": "HIGH",
                     "policy_section": "Policy Section 3.1",
+                    "policy_quote": "If a Corrigendum introduces an ambiguous commercial obligation or an unpriced Option Clause (>25% quantity variation), flag as HIGH risk and ESCALATE.",
                     "tender_citation": f"Corrigendum {tender.get('corrigendum_id')}, Clause 1 (superseding Base PDF Page 9 ATC Clause 1)",
                     "reasoning": f"Corrigendum supersedes the original 25% option clause to {int(opt_pct)}% without unit price revision, exceeding the 25% Corrigendum escalation threshold.",
                     "requires_escalation": True,
@@ -387,6 +391,7 @@ class LocalHeuristicMockLLMClient:
                     "title": f"Base Bid Quantity Option Clause ({int(opt_pct)}%)",
                     "severity": "MEDIUM",
                     "policy_section": "Policy Section 3.1",
+                    "policy_quote": "Any official Corrigendum or Addendum supersedes the original Bid Document.",
                     "tender_citation": "Base PDF Page 8, Buyer Added ATC Clause 8 (OPTION CLAUSE)",
                     "reasoning": f"Base bid includes a {int(opt_pct)}% quantity option clause (not introduced by a Corrigendum); monitor pricing headroom.",
                     "requires_escalation": False,
@@ -399,6 +404,11 @@ class LocalHeuristicMockLLMClient:
                 "title": "Payment Terms Assessment",
                 "severity": "MEDIUM" if pay_days > 45 else "LOW",
                 "policy_section": "Policy Section 3.2",
+                "policy_quote": (
+                    "Custom payment milestones exceeding 45 days are MEDIUM risk."
+                    if pay_days > 45
+                    else "Standard GeM 10-day CRAC payment terms are LOW risk."
+                ),
                 "tender_citation": "Base PDF GeM GTC / CRAC Acceptance Terms",
                 "reasoning": (
                     f"Custom payment cycle of {pay_days} days exceeds 45 days."
@@ -475,3 +485,44 @@ def build_llm_client(settings: Settings) -> LLMClient:
     raise ValueError(
         f"Unsupported LLM_PROVIDER '{settings.llm_provider}'. Choose 'gemini', 'openai', or 'mock'."
     )
+
+
+def build_embed_fn(
+    settings: Settings,
+) -> Optional[Callable[[list[str]], list[list[float]]]]:
+    """Build a batch embedding callable for Hybrid BM25 + Dense RRF policy retrieval."""
+    if not settings.enable_hybrid_rag or settings.llm_provider == "mock":
+        return None
+
+    if settings.llm_provider == "gemini":
+        if not settings.gemini_api_key:
+            return None
+        from google import genai
+
+        client = genai.Client(api_key=settings.gemini_api_key)
+        model = settings.gemini_embedding_model
+
+        def _embed_gemini(texts: list[str]) -> list[list[float]]:
+            response = client.models.embed_content(model=model, contents=texts)
+            return [list(emb.values) for emb in response.embeddings]
+
+        return _embed_gemini
+
+    if settings.llm_provider == "openai":
+        if not settings.openai_api_key:
+            return None
+        from openai import OpenAI
+
+        client = OpenAI(
+            api_key=settings.openai_api_key,
+            timeout=settings.llm_timeout_seconds,
+        )
+        model = settings.openai_embedding_model
+
+        def _embed_openai(texts: list[str]) -> list[list[float]]:
+            response = client.embeddings.create(model=model, input=texts)
+            return [list(item.embedding) for item in response.data]
+
+        return _embed_openai
+
+    return None

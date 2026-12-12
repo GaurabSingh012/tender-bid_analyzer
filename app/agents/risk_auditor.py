@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Optional
 
@@ -10,6 +11,7 @@ from app.llm.client import LLMClient
 from app.models.schemas import (
     EligibilityReport,
     ExtractedTenderData,
+    PolicyChunk,
     RiskAuditReport,
     RiskSeverity,
     ToolCallTrace,
@@ -21,26 +23,39 @@ from app.utils.resilience import execute_with_transient_retry
 RISK_AUDITOR_SYSTEM_PROMPT = """You are a meticulous Commercial Risk Auditor for an Indian IT Hardware & Services bidder on GeM.
 
 Your task:
-Evaluate the extracted tender terms (and any Corrigendum overrides) strictly against the retrieved Internal Bid Policy clauses.
+Evaluate the extracted tender terms (and any Corrigendum overrides) strictly against the retrieved Internal Bid Policy clauses provided in the user message.
 
 Mandatory Rules:
-1. Every risk flag MUST cite an exact policy section in the format `Policy Section X.Y` (e.g., `Policy Section 2.1`, `Policy Section 3.1`) from the retrieved policy clauses. NEVER invent section numbers.
-2. Every risk flag MUST include a specific `tender_citation` pointing to the exact Base PDF page/section or Corrigendum clause.
-3. Severity & Escalation alignment:
-   - `Policy Section 1.3`: ePBG > 5% -> HIGH risk, requires_escalation = true.
-   - `Policy Section 2.1`: Onsite OEM warranty > 3 years (e.g., 5 years) -> HIGH risk, requires_escalation = true. Up to 3 years -> LOW risk.
-   - `Policy Section 3.1`: If a Corrigendum introduces an ambiguous commercial obligation or an unpriced Option Clause (>25% quantity variation) -> HIGH risk, requires_escalation = true. (Note: a base-PDF-only option clause without Corrigendum expansion is at most MEDIUM risk unless explicitly ambiguous.)
-   - `Policy Section 3.2`: Standard GeM 10-day CRAC payment terms -> LOW risk. Custom payment milestones > 45 days -> MEDIUM risk.
-4. Set `escalation_required = true` if and only if any risk flag has `severity == "HIGH"` or `requires_escalation == true`.
-5. Set `overall_risk_level` to the maximum severity across all `risk_flags`."""
+1. Rely ONLY on the retrieved policy clauses for all thresholds, limits, and redlines. Never assume unstated company limits.
+2. Every risk flag MUST cite an exact `policy_section` in the format `Policy Section X.Y` present in the retrieved clauses. NEVER invent section numbers.
+3. Every risk flag MUST include a `policy_quote` copied verbatim from that cited policy clause proving the rule or threshold applied.
+4. Every risk flag MUST include a specific `tender_citation` pointing to the exact Base PDF page/section or Corrigendum clause.
+5. Severity mapping:
+   - `HIGH` (`requires_escalation = true`): Tender term breaches a policy redline, triggers mandatory Bid Manager escalation in the retrieved clause, or introduces an unpriced/ambiguous Corrigendum obligation.
+   - `MEDIUM` (`requires_escalation = false`): Non-standard or elevated commercial exposure that does not breach a hard escalation threshold in the retrieved policy.
+   - `LOW` (`requires_escalation = false`): Compliant with the retrieved policy clause.
+6. Set `escalation_required = true` if and only if any risk flag has `severity == "HIGH"` or `requires_escalation == true`.
+7. Set `overall_risk_level` to the maximum severity across all `risk_flags`."""
+
+_SEVERITY_RANK = {
+    RiskSeverity.LOW: 0,
+    RiskSeverity.MEDIUM: 1,
+    RiskSeverity.HIGH: 2,
+}
+
+
+def _normalize_text(text: str) -> str:
+    """Strip Markdown emphasis/quotes and collapse whitespace for verbatim quote verification."""
+    cleaned = re.sub(r"[*_`\"']", "", text.lower())
+    return re.sub(r"\s+", " ", cleaned).strip()
 
 
 class CitationValidationError(ValueError):
-    """Raised when the Risk Auditor omits required citations or hallucinates policy sections."""
+    """Raised when the Risk Auditor omits required citations, quotes, or hallucinates policy sections."""
 
 
 class CommercialRiskAuditorAgent:
-    """Retrieves relevant internal bid policy clauses via RAG and audits commercial risks."""
+    """Retrieves relevant internal bid policy clauses via per-clause RAG and audits commercial risks."""
 
     def __init__(
         self,
@@ -60,18 +75,26 @@ class CommercialRiskAuditorAgent:
         eligibility: EligibilityReport,
         retry_feedback: Optional[str] = None,
     ) -> tuple[RiskAuditReport, list[ToolCallTrace]]:
-        # Step 1: Retrieve relevant policy chunks via RAG
-        rag_query = self._build_rag_query(tender)
+        # Step 1: Retrieve relevant policy chunks via per-clause multi-query RAG
+        rag_queries = self._build_rag_queries(tender, eligibility)
         t0 = time.perf_counter()
-        retrieved_chunks = self.policy_retriever.retrieve(rag_query, top_k=7)
+        retrieved_chunks = self.policy_retriever.retrieve_multi(
+            rag_queries,
+            top_k_per_query=2,
+            max_results=8,
+        )
         rag_latency = round((time.perf_counter() - t0) * 1000.0, 2)
 
         tool_traces: list[ToolCallTrace] = [
             ToolCallTrace(
                 tool_name="rag.policy_retriever",
-                inputs={"query": rag_query, "top_k": 7},
+                inputs={
+                    "mode": self.policy_retriever.retrieval_mode,
+                    "queries": rag_queries,
+                    "top_k_per_query": 2,
+                },
                 output_summary=(
-                    f"Retrieved {len(retrieved_chunks)} policy clauses: "
+                    f"Retrieved {len(retrieved_chunks)} policy clauses via {len(rag_queries)} sub-queries: "
                     + ", ".join(f"{c.section_id} ({c.score})" for c in retrieved_chunks)
                 ),
                 latency_ms=rag_latency,
@@ -98,17 +121,22 @@ class CommercialRiskAuditorAgent:
         )
         tool_traces.extend(llm_traces)
 
-        # Step 3: Strict schema & grounding validation
+        # Step 3: Strict schema & grounding validation against the retrieved clauses
         report = RiskAuditReport.model_validate(raw_dict)
-        self._validate_grounding(report)
+        self._validate_grounding(report, retrieved_chunks)
         if not report.retrieved_policy_sections:
             report = report.model_copy(
                 update={"retrieved_policy_sections": [c.section_id for c in retrieved_chunks]}
             )
         return report, tool_traces
 
-    def _validate_grounding(self, report: RiskAuditReport) -> None:
+    def _validate_grounding(
+        self,
+        report: RiskAuditReport,
+        retrieved_chunks: list[PolicyChunk],
+    ) -> None:
         valid_sections = self.policy_retriever.valid_section_ids
+        retrieved_by_id = {c.section_id: c for c in retrieved_chunks}
         errors: list[str] = []
 
         for idx, flag in enumerate(report.risk_flags):
@@ -117,6 +145,21 @@ class CommercialRiskAuditorAgent:
                     f"risk_flags[{idx}].policy_section='{flag.policy_section}' does not exist in internal_bid_policy.md. "
                     f"Allowed sections: {sorted(valid_sections)}."
                 )
+            elif flag.policy_section not in retrieved_by_id:
+                errors.append(
+                    f"risk_flags[{idx}].policy_section='{flag.policy_section}' was not in the retrieved policy clauses. "
+                    f"Retrieved sections: {sorted(retrieved_by_id)}."
+                )
+            else:
+                chunk = retrieved_by_id[flag.policy_section]
+                norm_quote = _normalize_text(flag.policy_quote)
+                norm_clause = _normalize_text(f"{chunk.title}: {chunk.content}")
+                if len(norm_quote) < 8 or norm_quote not in norm_clause:
+                    errors.append(
+                        f"risk_flags[{idx}].policy_quote does not match verbatim text of '{flag.policy_section}'. "
+                        f"Copy an exact snippet from that clause."
+                    )
+
             if not flag.tender_citation or len(flag.tender_citation.strip()) < 4:
                 errors.append(
                     f"risk_flags[{idx}].tender_citation must cite a specific page, clause, or Corrigendum reference."
@@ -130,29 +173,77 @@ class CommercialRiskAuditorAgent:
                 "One or more risk_flags are HIGH or mark requires_escalation=true, so `escalation_required` must be true."
             )
 
+        max_flag_severity = max(
+            (f.severity for f in report.risk_flags),
+            key=lambda s: _SEVERITY_RANK[s],
+        )
+        if _SEVERITY_RANK[report.overall_risk_level] < _SEVERITY_RANK[max_flag_severity]:
+            errors.append(
+                f"overall_risk_level='{report.overall_risk_level.value}' is lower than the highest risk flag "
+                f"severity '{max_flag_severity.value}'."
+            )
+
         if errors:
             raise CitationValidationError(" ; ".join(errors))
 
     @staticmethod
-    def _build_rag_query(tender: ExtractedTenderData) -> str:
-        terms = [
-            f"warranty {tender.warranty_years} years onsite OEM",
-            f"ePBG {tender.epbg_percent} percent",
-            f"EMD {tender.emd_amount_inr}",
-            f"MII {tender.mii_class_restriction.value}",
-            f"payment terms {tender.payment_terms_days} days CRAC",
-        ]
-        if tender.has_corrigendum or tender.option_clause_percent:
-            terms.append(
-                f"corrigendum addendum option clause {tender.option_clause_percent}% quantity variation"
+    def _build_rag_queries(
+        tender: ExtractedTenderData,
+        eligibility: EligibilityReport,
+    ) -> list[str]:
+        """Build independent per-clause queries strictly from extracted tender facts and citations."""
+        raw_queries: list[str] = []
+
+        # 1. Verbatim PDF / Corrigendum citations extracted by Agent 1
+        for citation in tender.field_citations:
+            if citation.quote.strip():
+                field_label = citation.field_name.replace("_", " ")
+                raw_queries.append(f"{field_label}: {citation.quote.strip()}")
+
+        # 2. Reconciled Corrigendum amendments
+        for amendment in tender.amendments:
+            field_label = amendment.field_name.replace("_", " ")
+            raw_queries.append(
+                f"{field_label}: {amendment.amended_value} ({amendment.rationale})"
             )
-        return " ; ".join(terms)
+
+        # 3. Active non-null commercial fields directly from extracted tender data
+        if tender.warranty_details:
+            raw_queries.append(f"warranty: {tender.warranty_details}")
+        elif tender.warranty_years is not None:
+            raw_queries.append(f"warranty {tender.warranty_years} years")
+
+        if tender.epbg_required or tender.epbg_percent > 0:
+            raw_queries.append(f"ePBG {tender.epbg_percent}%")
+
+        if tender.emd_required or tender.emd_amount_inr > 0:
+            raw_queries.append(f"EMD {tender.emd_amount_inr}")
+
+        if tender.option_clause_percent is not None:
+            raw_queries.append(f"option clause {tender.option_clause_percent}%")
+
+        if tender.payment_terms_summary:
+            raw_queries.append(f"payment terms: {tender.payment_terms_summary}")
+
+        # 4. Soft warnings escalated from Agent 2
+        for warning in eligibility.soft_warnings:
+            if warning.strip():
+                raw_queries.append(warning.strip())
+
+        seen: set[str] = set()
+        unique_queries: list[str] = []
+        for q in raw_queries:
+            key = q.lower()
+            if key not in seen:
+                seen.add(key)
+                unique_queries.append(q)
+        return unique_queries
 
     @staticmethod
     def _build_user_prompt(
         tender: ExtractedTenderData,
         eligibility: EligibilityReport,
-        retrieved_chunks: list,
+        retrieved_chunks: list[PolicyChunk],
         retry_feedback: Optional[str],
     ) -> str:
         policy_block = "\n".join(

@@ -186,7 +186,7 @@ class EligibilityVerifier:
                 f"ePBG ({epbg_pct:.2f}%) exceeds company cap ({company.max_epbg_percent:.2f}%); "
                 "classified as HIGH commercial risk requiring Bid Manager escalation."
             )
-            soft_warnings.append(f"[Policy Section 1.3] ePBG exceeds 5% cap: {epbg_reason}")
+            soft_warnings.append(f"[Policy Section 1.3] ePBG exceeds {company.max_epbg_percent:g}% cap: {epbg_reason}")
 
         gates.append(
             EligibilityGateResult(

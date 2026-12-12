@@ -171,6 +171,11 @@ class RiskFlag(BaseModel):
         ...,
         description="Must match exact format 'Policy Section X.Y' (e.g. 'Policy Section 2.1').",
     )
+    policy_quote: str = Field(
+        ...,
+        min_length=8,
+        description="Short verbatim quote copied from the cited policy clause proving the redline.",
+    )
     tender_citation: str = Field(
         ...,
         min_length=3,

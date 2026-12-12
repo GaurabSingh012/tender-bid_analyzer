@@ -48,7 +48,7 @@ class BidDecisionOrchestrator:
              └──────────────────────────────────────────────────────┘
              │
              ▼
-      [verify_eligibility] (Deterministic Python + SQLite — NO LLM)
+      [verify_eligibility] (Deterministic Python + SQLite)
              │
              ├──(Hard Gate Failed)──► [short_circuit_no_go] ──► COMPLETED (NO_GO)
              │

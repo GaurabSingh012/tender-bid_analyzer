@@ -9,7 +9,7 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Upload
 
 from app.config import Settings, get_settings
 from app.db.database import DatabaseManager
-from app.llm.client import build_llm_client
+from app.llm.client import build_embed_fn, build_llm_client
 from app.models.schemas import (
     AnalyzeResponse,
     ResumeRequest,
@@ -34,7 +34,8 @@ def create_app(
         else:
             db = DatabaseManager(cfg.database_path)
             db.seed_company_profile(cfg.company_profile_path)
-            retriever = PolicyRetriever(cfg.policy_path)
+            embed_fn = build_embed_fn(cfg)
+            retriever = PolicyRetriever(cfg.policy_path, embed_fn=embed_fn)
             llm_client = build_llm_client(cfg)
             application.state.db = db
             application.state.orchestrator = BidDecisionOrchestrator(
@@ -67,6 +68,7 @@ def create_app(
         return {
             "status": "ok",
             "llm_provider": orch.llm_client.provider_name,
+            "rag_retrieval_mode": orch.policy_retriever.retrieval_mode,
             "company_loaded": company.company_name,
             "computed_3yr_avg_turnover_lakhs": company.avg_3yr_turnover_lakhs,
             "indexed_policy_sections": sorted(orch.policy_retriever.valid_section_ids),
