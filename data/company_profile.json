@@ -1,0 +1,51 @@
+{
+  "company_name": "Apex Systems & Solutions Pvt Ltd",
+  "incorporation_year": 2019,
+  "msme_registered": true,
+  "msme_category": "Small",
+  "startup_dpiit_recognized": false,
+  "local_supplier_class": "Class-II",
+  "local_content_percent": 25.0,
+  "annual_turnover_lakhs": [
+    {
+      "fy": "2022-23",
+      "turnover_inr_lakhs": 72.0,
+      "net_worth_positive": true
+    },
+    {
+      "fy": "2023-24",
+      "turnover_inr_lakhs": 84.0,
+      "net_worth_positive": true
+    },
+    {
+      "fy": "2024-25",
+      "turnover_inr_lakhs": 96.0,
+      "net_worth_positive": true
+    }
+  ],
+  "max_emd_capacity_inr": 150000,
+  "max_epbg_percent": 5.0,
+  "certifications": [
+    "ISO 9001:2015",
+    "ISO 27001:2022"
+  ],
+  "oem_authorizations": [
+    "HP",
+    "Dell",
+    "Lenovo"
+  ],
+  "past_projects": [
+    {
+      "client": "State University",
+      "category": "IT Hardware Supply",
+      "value_inr_lakhs": 14.5,
+      "year": 2024
+    },
+    {
+      "client": "Regional Research Lab",
+      "category": "Desktop & Laptop Supply",
+      "value_inr_lakhs": 9.2,
+      "year": 2025
+    }
+  ]
+}
