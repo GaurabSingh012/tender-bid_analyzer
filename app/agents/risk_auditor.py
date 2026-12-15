@@ -11,6 +11,8 @@ from app.llm.client import LLMClient
 from app.models.schemas import (
     EligibilityReport,
     ExtractedTenderData,
+    MIIClassRestriction,
+    OptionClauseSource,
     PolicyChunk,
     RiskAuditReport,
     RiskSeverity,
@@ -23,7 +25,7 @@ from app.utils.resilience import execute_with_transient_retry
 RISK_AUDITOR_SYSTEM_PROMPT = """You are a meticulous Commercial Risk Auditor for an Indian IT Hardware & Services bidder on GeM.
 
 Your task:
-Evaluate the extracted tender terms (and any Corrigendum overrides) strictly against the retrieved Internal Bid Policy clauses provided in the user message.
+Evaluate the active commercial terms of the tender (and any Corrigendum overrides) strictly against the retrieved Internal Bid Policy clauses provided in the user message.
 
 Mandatory Rules:
 1. Rely ONLY on the retrieved policy clauses for all thresholds, limits, and redlines. Never assume unstated company limits.
@@ -31,17 +33,54 @@ Mandatory Rules:
 3. Every risk flag MUST include a `policy_quote` copied verbatim from that cited policy clause proving the rule or threshold applied.
 4. Every risk flag MUST include a specific `tender_citation` pointing to the exact Base PDF page/section or Corrigendum clause.
 5. Severity mapping:
-   - `HIGH` (`requires_escalation = true`): Tender term breaches a policy redline, triggers mandatory Bid Manager escalation in the retrieved clause, or introduces an unpriced/ambiguous Corrigendum obligation.
-   - `MEDIUM` (`requires_escalation = false`): Non-standard or elevated commercial exposure that does not breach a hard escalation threshold in the retrieved policy.
-   - `LOW` (`requires_escalation = false`): Compliant with the retrieved policy clause.
+  - `HIGH` (`requires_escalation = true`): Tender term breaches a policy redline, triggers mandatory Bid Manager escalation in the retrieved clause, or introduces an unpriced/ambiguous Corrigendum obligation.
+  - `MEDIUM` (`requires_escalation = false`): Non-standard or elevated commercial exposure that does not breach a hard escalation threshold in the retrieved policy.
+  - `LOW` (`requires_escalation = false`): Compliant with the retrieved policy clause.
 6. Set `escalation_required = true` if and only if any risk flag has `severity == "HIGH"` or `requires_escalation == true`.
-7. Set `overall_risk_level` to the maximum severity across all `risk_flags`."""
+7. Set `overall_risk_level` to the maximum severity across all `risk_flags`.
+8. Be concise and signal-focused: ONLY create risk flags for active commercial clauses present in the tender (e.g., warranty, option clause, payment terms, active ePBG/EMD, Corrigendum overrides, or policy breaches). Do NOT emit redundant `LOW` flags for inactive/not-required terms (e.g., EMD not required, ePBG not required, no Corrigendum issued). Keep `reasoning` and `summary` to 1-2 crisp sentences."""
 
 _SEVERITY_RANK = {
     RiskSeverity.LOW: 0,
     RiskSeverity.MEDIUM: 1,
     RiskSeverity.HIGH: 2,
 }
+
+# Fields excluded from raw field_citation RAG expansion:
+# - Pure tender header metadata (never maps to policy clauses)
+# - Stage 2 deterministic fields (queried explicitly below only when active)
+# - Commercial fields already emitted as clean structured queries below (avoids duplicates)
+# NOTE: Any unknown/new field_name (e.g., liquidated_damages) is intentionally NOT skipped.
+_SKIP_CITATION_FIELDS = frozenset(
+    {
+        "bid_number",
+        "buyer_organization",
+        "item_category",
+        "quantity",
+        "estimated_bid_value_inr",
+        "bid_end_date",
+        "min_avg_annual_turnover_lakhs",
+        "mse_exemption_turnover",
+        "mse_exemption_experience",
+        "startup_exemption_turnover",
+        "startup_exemption_experience",
+        "emd_required",
+        "emd_amount_inr",
+        "mse_emd_exemption_allowed",
+        "epbg_required",
+        "epbg_percent",
+        "epbg_duration_months",
+        "mii_purchase_preference",
+        "mii_class_restriction",
+        "warranty_years",
+        "warranty_details",
+        "option_clause_percent",
+        "option_clause_source",
+        "option_clause_unpriced",
+        "payment_terms_days",
+        "payment_terms_summary",
+    }
+)
 
 
 def _normalize_text(text: str) -> str:
@@ -75,7 +114,7 @@ class CommercialRiskAuditorAgent:
         eligibility: EligibilityReport,
         retry_feedback: Optional[str] = None,
     ) -> tuple[RiskAuditReport, list[ToolCallTrace]]:
-        # Step 1: Retrieve relevant policy chunks via per-clause multi-query RAG
+        # Step 1: Retrieve relevant policy chunks via focused per-clause multi-query RAG
         rag_queries = self._build_rag_queries(tender, eligibility)
         t0 = time.perf_counter()
         retrieved_chunks = self.policy_retriever.retrieve_multi(
@@ -191,11 +230,13 @@ class CommercialRiskAuditorAgent:
         tender: ExtractedTenderData,
         eligibility: EligibilityReport,
     ) -> list[str]:
-        """Build independent per-clause queries strictly from extracted tender facts and citations."""
+        """Build focused per-clause RAG queries from active commercial terms and custom citations."""
         raw_queries: list[str] = []
 
-        # 1. Verbatim PDF / Corrigendum citations extracted by Agent 1
+        # 1. Dynamic/custom PDF or Corrigendum citations (skip metadata & duplicates handled below)
         for citation in tender.field_citations:
+            if citation.field_name in _SKIP_CITATION_FIELDS:
+                continue
             if citation.quote.strip():
                 field_label = citation.field_name.replace("_", " ")
                 raw_queries.append(f"{field_label}: {citation.quote.strip()}")
@@ -204,10 +245,10 @@ class CommercialRiskAuditorAgent:
         for amendment in tender.amendments:
             field_label = amendment.field_name.replace("_", " ")
             raw_queries.append(
-                f"{field_label}: {amendment.amended_value} ({amendment.rationale})"
+                f"corrigendum {field_label}: {amendment.amended_value} ({amendment.rationale})"
             )
 
-        # 3. Active non-null commercial fields directly from extracted tender data
+        # 3. Active commercial fields directly from extracted tender data
         if tender.warranty_details:
             raw_queries.append(f"warranty: {tender.warranty_details}")
         elif tender.warranty_years is not None:
@@ -219,16 +260,23 @@ class CommercialRiskAuditorAgent:
         if tender.emd_required or tender.emd_amount_inr > 0:
             raw_queries.append(f"EMD {tender.emd_amount_inr}")
 
+        if tender.mii_class_restriction != MIIClassRestriction.NONE:
+            raw_queries.append(f"Make in India MII {tender.mii_class_restriction.value}")
+
         if tender.option_clause_percent is not None:
-            raw_queries.append(f"option clause {tender.option_clause_percent}%")
+            if tender.option_clause_source == OptionClauseSource.CORRIGENDUM:
+                raw_queries.append(f"corrigendum option clause {tender.option_clause_percent}%")
+            else:
+                raw_queries.append(f"option clause {tender.option_clause_percent}%")
 
         if tender.payment_terms_summary:
             raw_queries.append(f"payment terms: {tender.payment_terms_summary}")
 
-        # 4. Soft warnings escalated from Agent 2
+        # 4. Policy soft warnings from Agent 2 (exclude manual unverified ATC items)
         for warning in eligibility.soft_warnings:
-            if warning.strip():
-                raw_queries.append(warning.strip())
+            cleaned = warning.strip()
+            if cleaned and not cleaned.startswith("[Unverified Requirement"):
+                raw_queries.append(cleaned)
 
         seen: set[str] = set()
         unique_queries: list[str] = []
@@ -250,10 +298,11 @@ class CommercialRiskAuditorAgent:
             f"- [{c.section_id} | {c.title}] (relevance={c.score}): {c.content}"
             for c in retrieved_chunks
         )
+        tender_payload = tender.model_dump(exclude={"unverified_requirements"})
         parts = [
-            f"EXTRACTED_TENDER_JSON:\n{json.dumps(tender.model_dump(), indent=2)}",
+            f"EXTRACTED_TENDER_JSON:\n{json.dumps(tender_payload, separators=(',', ':'))}",
             f"RETRIEVED_POLICY_CLAUSES:\n{policy_block}",
-            f"DETERMINISTIC_ELIGIBILITY_SUMMARY:\n{json.dumps(eligibility.model_dump(), indent=2)}",
+            f"DETERMINISTIC_ELIGIBILITY_SUMMARY:\n{json.dumps(eligibility.model_dump(), separators=(',', ':'))}",
         ]
         if retry_feedback:
             parts.append(

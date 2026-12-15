@@ -88,6 +88,13 @@ def create_app(
             default=None,
             description="Optional official Corrigendum file (.txt, .md, or .pdf)",
         ),
+        strict_mode: bool = Form(
+            default=False,
+            description=(
+                "Fail-safe mode: when true, any mandatory tender/ATC requirement not covered by "
+                "automated eligibility gates forces ESCALATE_TO_BID_MANAGER instead of GO."
+            ),
+        ),
         simulate_transient_failure: bool = Form(
             default=False,
             description="Optional demo toggle: injects a single transient LLM timeout to demonstrate automatic recovery.",
@@ -116,6 +123,7 @@ def create_app(
             corrigendum_bytes=corr_bytes,
             corrigendum_filename=corr_name,
             simulate_transient_failure=simulate_transient_failure,
+            strict_mode=strict_mode,
         )
 
     @app.get("/runs/{run_id}/trace", response_model=RunTraceResponse, tags=["Observability"])

@@ -204,6 +204,39 @@ class EligibilityVerifier:
             )
         )
 
+        # ------------------------------------------------------------------
+        # Advisory Check 5: Unverified Tender / ATC Requirements (Fail-Safe Soft Gate)
+        # ------------------------------------------------------------------
+        unverified = tender.unverified_requirements
+        if not unverified:
+            unverified_ok = True
+            unverified_reason = "No unverified mandatory tender or ATC requirements flagged."
+        else:
+            unverified_ok = False
+            unverified_reason = (
+                f"{len(unverified)} mandatory tender/ATC requirement(s) are not covered by automated "
+                "eligibility gates and require manual Bid Manager verification."
+            )
+            for item in unverified:
+                soft_warnings.append(
+                    f"[Unverified Requirement | {item.source_doc} {item.page_or_section}] "
+                    f"{item.requirement}: {item.reason}"
+                )
+
+        gates.append(
+            EligibilityGateResult(
+                gate_name="Unverified Mandatory Tender / ATC Requirements",
+                policy_section="Manual Verification",
+                passed=unverified_ok,
+                is_hard_gate=False,
+                company_value="Automated checks cover Turnover, EMD, MII Class, and ePBG only",
+                tender_requirement=(
+                    f"{len(unverified)} unverified clause(s) flagged" if unverified else "None"
+                ),
+                reason=unverified_reason,
+            )
+        )
+
         report = EligibilityReport(
             company_name=company.company_name,
             computed_3yr_avg_turnover_lakhs=company.avg_3yr_turnover_lakhs,

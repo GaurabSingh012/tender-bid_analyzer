@@ -59,12 +59,12 @@ class BidDecisionOrchestrator:
              │
              ▼
       [finalize_decision]
-             ├──(HIGH Risk / Escalation)──► PAUSED_FOR_HUMAN_REVIEW (ESCALATE_TO_BID_MANAGER)
-             │                                      │
-             │                             POST /runs/{run_id}/resume
-             │                                      ▼
-             │                              COMPLETED (GO or NO_GO)
-             └──(Acceptable Risk)─────────► COMPLETED (GO)
+             ├──(HIGH Risk / Escalation / Strict Mode Unverified)──► PAUSED_FOR_HUMAN_REVIEW (ESCALATE_TO_BID_MANAGER)
+             │                                                              │
+             │                                                     POST /runs/{run_id}/resume
+             │                                                              ▼
+             │                                                      COMPLETED (GO or NO_GO)
+             └──(Acceptable Risk)─────────────────────────────────► COMPLETED (GO)
     """
 
     def __init__(
@@ -91,12 +91,14 @@ class BidDecisionOrchestrator:
         corrigendum_bytes: Optional[bytes] = None,
         corrigendum_filename: Optional[str] = None,
         simulate_transient_failure: bool = False,
+        strict_mode: bool = False,
     ) -> AnalyzeResponse:
         run_id = str(uuid.uuid4())
         state = WorkflowState(
             run_id=run_id,
             tender_filename=tender_filename,
             corrigendum_filename=corrigendum_filename,
+            strict_mode=strict_mode,
             status=RunStatus.RUNNING,
             current_node="parse_documents",
         )
@@ -289,23 +291,44 @@ class BidDecisionOrchestrator:
         # ------------------------------------------------------------------
         step_index += 1
         t0 = time.perf_counter()
+
+        policy_soft_warnings = [
+            w for w in eligibility_report.soft_warnings if not w.startswith("[Unverified Requirement")
+        ]
+        unverified_items = extracted_tender.unverified_requirements
+        strict_unverified_escalation = strict_mode and len(unverified_items) > 0
+
         needs_escalation = (
             risk_report.escalation_required
             or risk_report.overall_risk_level == RiskSeverity.HIGH
             or any(f.severity == RiskSeverity.HIGH or f.requires_escalation for f in risk_report.risk_flags)
-            or len(eligibility_report.soft_warnings) > 0
+            or len(policy_soft_warnings) > 0
+            or strict_unverified_escalation
         )
 
         if needs_escalation:
+            reasons: list[str] = []
             high_flags = [
                 f"{f.title} ({f.policy_section})"
                 for f in risk_report.risk_flags
                 if f.severity == RiskSeverity.HIGH or f.requires_escalation
             ]
+            if high_flags:
+                reasons.append("HIGH commercial risk / Corrigendum trigger(s): " + ", ".join(high_flags))
+            if policy_soft_warnings:
+                reasons.append("Policy soft warning(s): " + "; ".join(policy_soft_warnings))
+            if strict_unverified_escalation:
+                unverified_summary = "; ".join(
+                    f"{u.requirement} [{u.source_doc} {u.page_or_section}] — Reason: {u.reason}"
+                    for u in unverified_items
+                )
+                reasons.append(
+                    f"Strict-mode unverified tender/ATC requirement(s) ({len(unverified_items)}): {unverified_summary}"
+                )
+
             rationale = (
-                "Eligible on deterministic gates, but paused for Bid Manager approval due to HIGH commercial risk / "
-                "Corrigendum trigger(s): "
-                + (", ".join(high_flags) if high_flags else "; ".join(eligibility_report.soft_warnings))
+                "Eligible on deterministic gates, but paused for Bid Manager approval due to: "
+                + " | ".join(reasons)
             )
             decision = BidDecision.ESCALATE_TO_BID_MANAGER
             status = RunStatus.PAUSED_FOR_HUMAN_REVIEW
@@ -332,6 +355,8 @@ class BidDecisionOrchestrator:
                 input_summary={
                     "is_eligible": eligibility_report.is_eligible,
                     "overall_risk_level": risk_report.overall_risk_level.value,
+                    "strict_mode": strict_mode,
+                    "unverified_requirements_count": len(unverified_items),
                     "escalation_required": needs_escalation,
                 },
                 output_summary={
@@ -489,6 +514,7 @@ class BidDecisionOrchestrator:
                             "option_clause_percent": extracted.option_clause_percent,
                             "amendments_count": len(extracted.amendments),
                             "citations_count": len(extracted.field_citations),
+                            "unverified_requirements_count": len(extracted.unverified_requirements),
                         },
                         tool_calls=tool_traces,
                     ),
@@ -669,6 +695,14 @@ class BidDecisionOrchestrator:
                         detail=f"{am.field_name}: '{am.original_value}' -> '{am.amended_value}'",
                     )
                 )
+            for uv in state.extracted_tender.unverified_requirements:
+                citations.append(
+                    CitationSummary(
+                        source_type="UNVERIFIED_REQUIREMENT",
+                        reference=f"{uv.source_doc} | {uv.page_or_section}",
+                        detail=f"{uv.requirement}: {uv.reason}",
+                    )
+                )
         if state.eligibility_report:
             for g in state.eligibility_report.gates:
                 citations.append(
@@ -691,6 +725,7 @@ class BidDecisionOrchestrator:
         return AnalyzeResponse(
             run_id=state.run_id,
             status=state.status,
+            strict_mode=state.strict_mode,
             decision=state.decision,
             decision_rationale=state.decision_rationale,
             hitl_required=(state.status == RunStatus.PAUSED_FOR_HUMAN_REVIEW),

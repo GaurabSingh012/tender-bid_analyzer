@@ -15,25 +15,33 @@ EXTRACTOR_SYSTEM_PROMPT = """You are an expert Indian GeM (Government e-Marketpl
 Your task:
 1. Extract all structured fields from the GeM Bid PDF accurately.
 2. Pay close attention to:
-   - Bid Number, Buyer Organization, Item Category, Quantity, Estimated Bid Value (in INR)
-   - Minimum Average Annual Turnover (in INR Lakhs; null if not specified)
-   - MSE Exemption for Turnover vs Experience (NOTE: Partial relaxation for Experience does NOT grant Turnover exemption!)
-   - Startup Exemption for Turnover vs Experience
-   - EMD Required & EMD Amount (in INR), ePBG Required, ePBG Percentage & Duration (months)
-   - Make in India (MII) Purchase Preference & MII Class Restriction:
-       * "NONE" if MII class restriction is not applied
-       * "CLASS_1_AND_2" if both Class-I and Class-II local suppliers are eligible to bid (IMPORTANT: Standard GeM tenders say "Preference shall be given to Class 1 local supplier" AND "Allow participation only from Class 1/Class 2 local suppliers" / "Only Class-I and Class-II Local suppliers will be eligible to bid" — that is ALWAYS "CLASS_1_AND_2", NOT "CLASS_1_ONLY"!)
-       * "CLASS_1_ONLY" ONLY if Class-II suppliers are explicitly barred from participating and ONLY Class-I (>=50% local content) may bid
-   - Onsite OEM Warranty Duration (in years) — check Technical Specifications, Additional Specification Parameters, AND Buyer ATC
-   - Option Clause Percentage (e.g., 25, 30, 50), its source ("BASE_PDF", "CORRIGENDUM", or "NONE"), and whether it is unpriced ("without any change in unit price")
-   - Payment Terms (default 10 days for standard GeM CRAC unless custom milestones are specified)
+  - Bid Number, Buyer Organization, Item Category, Quantity, Estimated Bid Value (in INR)
+  - Minimum Average Annual Turnover (in INR Lakhs; null if not specified)
+  - MSE Exemption for Turnover vs Experience (NOTE: Partial relaxation for Experience does NOT grant Turnover exemption!)
+  - Startup Exemption for Turnover vs Experience
+  - EMD Required & EMD Amount (in INR), ePBG Required, ePBG Percentage & Duration (months)
+  - Make in India (MII) Purchase Preference & MII Class Restriction:
+    - "NONE" if MII class restriction is not applied
+    - "CLASS_1_AND_2" if both Class-I and Class-II local suppliers are eligible to bid (IMPORTANT: Standard GeM tenders say "Preference shall be given to Class 1 local supplier" AND "Allow participation only from Class 1/Class 2 local suppliers" / "Only Class-I and Class-II Local suppliers will be eligible to bid" — that is ALWAYS "CLASS_1_AND_2", NOT "CLASS_1_ONLY"!)
+    - "CLASS_1_ONLY" ONLY if Class-II suppliers are explicitly barred from participating and ONLY Class-I (>=50% local content) may bid
+  - Onsite OEM Warranty Duration (in years) — check Technical Specifications, Additional Specification Parameters, AND Buyer ATC
+  - Option Clause Percentage (e.g., 25, 30, 50), its source ("BASE_PDF", "CORRIGENDUM", or "NONE"), and whether it is unpriced ("without any change in unit price")
+  - Payment Terms (default 10 days for standard GeM CRAC unless custom milestones are specified)
 3. CORRIGENDUM RECONCILIATION RULE:
-   - If a Corrigendum is provided, its clauses SUPERSEDE the base PDF.
-   - Put the superseding values into the top-level fields (e.g., option_clause_percent=30, option_clause_source="CORRIGENDUM").
-   - Record EVERY amended or clarified term in `amendments` with BOTH `original_value` + `original_citation` AND `amended_value` + `corrigendum_citation`.
+  - If a Corrigendum is provided, its clauses SUPERSEDE the base PDF.
+  - Put the superseding values into the top-level fields (e.g., option_clause_percent=30, option_clause_source="CORRIGENDUM").
+  - Record EVERY amended or clarified term in `amendments` with BOTH `original_value` + `original_citation` AND `amended_value` + `corrigendum_citation`.
 4. CITATIONS RULE:
-   - Provide grounded `field_citations` referencing exact `--- PAGE N ---` / section headers or Corrigendum clause numbers.
-   - Never invent values not supported by the source documents."""
+  - Provide grounded `field_citations` referencing exact `--- PAGE N ---` / section headers or Corrigendum clause numbers.
+  - Never invent values not supported by the source documents.
+5. UNVERIFIED REQUIREMENTS RULE (FAIL-SAFE):
+  - Populate `unverified_requirements` with any mandatory tender or Buyer-Added ATC requirement that is NOT covered by the automated numeric/boolean eligibility fields above.
+  - Specifically look for:
+    - Mandatory years of past experience (when not exempted) and past performance percentage (e.g., 50% quantity supplied in last 3 FYs)
+    - Mandatory OEM Authorization Certificate (MAF), OEM turnover requirements, or functional local service centre mandates
+    - Contradictory ATC clauses (e.g., header says MII Purchase Preference = No, but Buyer ATC mandates a Make in India certificate)
+    - Unusual or restrictive technical/licensing requirements (e.g., perpetual software licenses, uncommon hardware combinations)
+  - Each entry must cite the exact `source_doc` ("BASE_PDF" or "CORRIGENDUM"), `page_or_section`, and a concise `reason` explaining what the bid manager must verify. Leave as an empty list if none exist."""
 
 
 MII_CLASS_1_AND_2_RE = re.compile(

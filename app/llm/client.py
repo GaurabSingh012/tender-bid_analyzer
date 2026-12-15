@@ -32,16 +32,26 @@ class GeminiLLMClient:
 
     provider_name = "gemini"
 
-    def __init__(self, api_key: str, model: str = "gemini-2.5-flash", timeout: float = 45.0) -> None:
+    def __init__(
+        self,
+        api_key: str,
+        model: str = "gemini-2.5-flash",
+        timeout: float = 45.0,
+        thinking_budget: int = 0,
+    ) -> None:
         if not api_key:
             raise ValueError("GEMINI_API_KEY is required when LLM_PROVIDER=gemini.")
         from google import genai  # Lazy import so tests don't require SDK installed
         from google.genai import types
 
-        self._client = genai.Client(api_key=api_key)
+        self._client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=int(timeout * 1000)),
+        )
         self._types = types
         self._model = model
         self._timeout = timeout
+        self._thinking_budget = thinking_budget
 
     def generate_json(
         self,
@@ -49,29 +59,46 @@ class GeminiLLMClient:
         user_prompt: str,
         response_schema: Type[BaseModel],
     ) -> dict[str, Any]:
-        schema_json = json.dumps(response_schema.model_json_schema(), indent=2)
+        # Compact JSON schema cuts unnecessary prompt tokens
+        schema_json = json.dumps(response_schema.model_json_schema(), separators=(",", ":"))
         full_system = (
             f"{system_prompt}\n\n"
             f"You MUST return ONLY a valid JSON object strictly conforming to this JSON Schema:\n"
             f"{schema_json}"
         )
+
+        config_kwargs: dict[str, Any] = {
+            "system_instruction": full_system,
+            "response_mime_type": "application/json",
+            "temperature": 0.0,
+        }
+        if self._thinking_budget >= 0 and hasattr(self._types, "ThinkingConfig"):
+            config_kwargs["thinking_config"] = self._types.ThinkingConfig(
+                thinking_budget=self._thinking_budget
+            )
+
         try:
             response = self._client.models.generate_content(
                 model=self._model,
                 contents=user_prompt,
-                config=self._types.GenerateContentConfig(
-                    system_instruction=full_system,
-                    response_mime_type="application/json",
-                    temperature=0.0,
-                ),
+                config=self._types.GenerateContentConfig(**config_kwargs),
             )
         except TimeoutError as exc:
             raise LLMTimeoutError(str(exc)) from exc
         except Exception as exc:
             msg = str(exc).lower()
-            if any(k in msg for k in ("timeout", "429", "503", "rate limit", "temporarily unavailable")):
+            # Fallback if a model requires thinking enabled (e.g., rejects thinking_budget=0)
+            if "thinking" in msg and "thinking_config" in config_kwargs:
+                config_kwargs.pop("thinking_config", None)
+                response = self._client.models.generate_content(
+                    model=self._model,
+                    contents=user_prompt,
+                    config=self._types.GenerateContentConfig(**config_kwargs),
+                )
+            elif any(k in msg for k in ("timeout", "429", "503", "rate limit", "temporarily unavailable")):
                 raise TransientToolError(str(exc)) from exc
-            raise
+            else:
+                raise
 
         text = (response.text or "").strip()
         return _parse_json_payload(text)
@@ -473,6 +500,7 @@ def build_llm_client(settings: Settings) -> LLMClient:
             api_key=settings.gemini_api_key,
             model=settings.gemini_model,
             timeout=settings.llm_timeout_seconds,
+            thinking_budget=settings.gemini_thinking_budget,
         )
     if settings.llm_provider == "openai":
         return OpenAILLMClient(

@@ -10,7 +10,7 @@ from typing import Any, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
-POLICY_SECTION_PATTERN = re.compile(r"^Policy Section \d+\.\d+$")
+POLICY_SECTION_PATTERN = re.compile(r"^Policy Section \d+(\.\d+)*$")
 
 
 class BidDecision(str, Enum):
@@ -74,6 +74,23 @@ class AmendmentRecord(BaseModel):
     rationale: str = Field(..., min_length=1)
 
 
+class UnverifiedRequirement(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    requirement: str = Field(
+        ...,
+        min_length=3,
+        description="Mandatory tender or ATC requirement not covered by automated eligibility checks.",
+    )
+    source_doc: Literal["BASE_PDF", "CORRIGENDUM"] = Field(..., description="Originating document.")
+    page_or_section: str = Field(..., min_length=1, description="Exact page number and/or ATC clause reference.")
+    reason: str = Field(
+        ...,
+        min_length=5,
+        description="Why a bid manager must manually verify this before bidding.",
+    )
+
+
 class ExtractedTenderData(BaseModel):
     """Canonical structured extraction output from Agent 1 (reconciled with Corrigendum if present)."""
 
@@ -109,6 +126,7 @@ class ExtractedTenderData(BaseModel):
     corrigendum_id: Optional[str] = None
     amendments: list[AmendmentRecord] = Field(default_factory=list)
     field_citations: list[FieldCitation] = Field(default_factory=list)
+    unverified_requirements: list[UnverifiedRequirement] = Field(default_factory=list)
 
     @field_validator("field_citations")
     @classmethod
@@ -169,7 +187,7 @@ class RiskFlag(BaseModel):
     severity: RiskSeverity
     policy_section: str = Field(
         ...,
-        description="Must match exact format 'Policy Section X.Y' (e.g. 'Policy Section 2.1').",
+        description="Must match exact format 'Policy Section X' or 'Policy Section X.Y(.Z)' (e.g. 'Policy Section 2.1').",
     )
     policy_quote: str = Field(
         ...,
@@ -190,7 +208,7 @@ class RiskFlag(BaseModel):
         cleaned = value.strip()
         if not POLICY_SECTION_PATTERN.match(cleaned):
             raise ValueError(
-                f"Invalid policy_section '{value}'. Must strictly match 'Policy Section X.Y' (e.g., 'Policy Section 2.1')."
+                f"Invalid policy_section '{value}'. Must match 'Policy Section X' or 'Policy Section X.Y(.Z)' (e.g., 'Policy Section 2.1')."
             )
         return cleaned
 
@@ -256,6 +274,7 @@ class WorkflowState(BaseModel):
     run_id: str
     tender_filename: str
     corrigendum_filename: Optional[str] = None
+    strict_mode: bool = False
     status: RunStatus = RunStatus.RUNNING
     current_node: str = "init"
     decision: Optional[BidDecision] = None
@@ -282,7 +301,13 @@ class WorkflowState(BaseModel):
 class CitationSummary(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    source_type: Literal["TENDER_FIELD", "CORRIGENDUM_AMENDMENT", "POLICY_RISK", "ELIGIBILITY_GATE"]
+    source_type: Literal[
+        "TENDER_FIELD",
+        "CORRIGENDUM_AMENDMENT",
+        "POLICY_RISK",
+        "ELIGIBILITY_GATE",
+        "UNVERIFIED_REQUIREMENT",
+    ]
     reference: str
     detail: str
 
@@ -292,6 +317,7 @@ class AnalyzeResponse(BaseModel):
 
     run_id: str
     status: RunStatus
+    strict_mode: bool = False
     decision: Optional[BidDecision]
     decision_rationale: str
     hitl_required: bool
