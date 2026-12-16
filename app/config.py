@@ -27,9 +27,9 @@ def _env_bool(name: str, default: bool = True) -> bool:
 class Settings:
     llm_provider: str = os.getenv("LLM_PROVIDER", "gemini").lower()
     gemini_api_key: str = os.getenv("GEMINI_API_KEY", "")
-    gemini_model: str = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    gemini_model: str = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
     gemini_embedding_model: str = os.getenv("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001")
-    gemini_thinking_budget: int = int(os.getenv("GEMINI_THINKING_BUDGET", "1024"))
+    gemini_thinking_budget: int = int(os.getenv("GEMINI_THINKING_BUDGET", "512"))
     openai_api_key: str = os.getenv("OPENAI_API_KEY", "")
     openai_model: str = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
     openai_embedding_model: str = os.getenv("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small")
@@ -54,7 +54,7 @@ class Settings:
     transient_backoff_seconds: float = float(
         os.getenv("TRANSIENT_BACKOFF_SECONDS", "0.25")
     )
-    llm_timeout_seconds: float = float(os.getenv("LLM_TIMEOUT_SECONDS", "45.0"))
+    llm_timeout_seconds: float = float(os.getenv("LLM_TIMEOUT_SECONDS", "90.0"))
 
 
 def get_settings() -> Settings:
@@ -62,9 +62,9 @@ def get_settings() -> Settings:
     return Settings(
         llm_provider=os.getenv("LLM_PROVIDER", "gemini").lower(),
         gemini_api_key=os.getenv("GEMINI_API_KEY", ""),
-        gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+        gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash"),
         gemini_embedding_model=os.getenv("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001"),
-        gemini_thinking_budget=int(os.getenv("GEMINI_THINKING_BUDGET", "1024")),
+        gemini_thinking_budget=int(os.getenv("GEMINI_THINKING_BUDGET", "512")),
         openai_api_key=os.getenv("OPENAI_API_KEY", ""),
         openai_model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
         openai_embedding_model=os.getenv("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small"),
@@ -89,5 +89,5 @@ def get_settings() -> Settings:
         transient_backoff_seconds=float(
             os.getenv("TRANSIENT_BACKOFF_SECONDS", "0.25")
         ),
-        llm_timeout_seconds=float(os.getenv("LLM_TIMEOUT_SECONDS", "45.0")),
+        llm_timeout_seconds=float(os.getenv("LLM_TIMEOUT_SECONDS", "90.0")),
     )

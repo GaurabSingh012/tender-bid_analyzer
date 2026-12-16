@@ -35,9 +35,9 @@ class GeminiLLMClient:
     def __init__(
         self,
         api_key: str,
-        model: str = "gemini-2.5-flash",
-        timeout: float = 45.0,
-        thinking_budget: int = 0,
+        model: str = "gemini-3.5-flash",
+        timeout: float = 90.0,
+        thinking_budget: int = 512,
     ) -> None:
         if not api_key:
             raise ValueError("GEMINI_API_KEY is required when LLM_PROVIDER=gemini.")
@@ -95,7 +95,9 @@ class GeminiLLMClient:
                     contents=user_prompt,
                     config=self._types.GenerateContentConfig(**config_kwargs),
                 )
-            elif any(k in msg for k in ("timeout", "429", "503", "rate limit", "temporarily unavailable")):
+            elif any(k in msg for k in ("timeout", "deadline", "504")):
+                raise LLMTimeoutError(str(exc)) from exc
+            elif any(k in msg for k in ("429", "500", "503", "rate limit", "unavailable")):
                 raise TransientToolError(str(exc)) from exc
             else:
                 raise
@@ -143,7 +145,9 @@ class OpenAILLMClient:
             raise LLMTimeoutError(str(exc)) from exc
         except Exception as exc:
             msg = str(exc).lower()
-            if any(k in msg for k in ("timeout", "429", "503", "rate limit", "connection")):
+            if any(k in msg for k in ("timeout", "deadline", "504")):
+                raise LLMTimeoutError(str(exc)) from exc
+            if any(k in msg for k in ("429", "500", "503", "rate limit", "connection", "unavailable")):
                 raise TransientToolError(str(exc)) from exc
             raise
 
